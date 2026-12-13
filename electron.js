@@ -1075,6 +1075,8 @@ ipcMain.handle('email:sendInvoice', async (event, emailData) => {
 });
 
 // Send Test Email (verifies SMTP settings without an invoice)
+ipcMain.handle('app:getVersion', () => app.getVersion());
+
 ipcMain.handle('email:sendTest', async (event, { settings }) => {
   try {
     // Validate SMTP settings

@@ -123,6 +123,7 @@ contextBridge.exposeInMainWorld('electron', {
         'email:sendInvoiceWithPayment',
         'email:sendReminder',
         'email:sendTest',
+        'app:getVersion',
         // Payment Gateway
         'payment:createStripePaymentLink',
         'payment:createPayPalPaymentLink',

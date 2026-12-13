@@ -19,6 +19,14 @@ function App() {
   const [selectedClientId, setSelectedClientId] = useState(null);
   const [selectedStatusFilter, setSelectedStatusFilter] = useState(null);
   const [showKeyboardHelp, setShowKeyboardHelp] = useState(false);
+  const [appVersion, setAppVersion] = useState('');
+
+  // Show the real installed version (from package.json) instead of a fixed label
+  useEffect(() => {
+    window.electron?.ipcRenderer?.invoke('app:getVersion')
+      .then(v => setAppVersion(v || ''))
+      .catch(() => {});
+  }, []);
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState({ invoices: [], clients: [], items: [] });
@@ -512,7 +520,7 @@ function App() {
                 <span className="truncate">Keyboard Shortcuts</span>
               </button>
               <p className="text-xs text-gray-500 text-center truncate mb-2">
-                OwnInvoice Desktop v1.0.0
+                OwnInvoice Desktop{appVersion ? ` v${appVersion}` : ''}
               </p>
             </>
           )}
