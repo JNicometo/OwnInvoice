@@ -47,6 +47,16 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
   const [generatingPaymentLink, setGeneratingPaymentLink] = useState(false);
   const { getInvoice, getSettings, saveInvoiceAsPDF, sendInvoiceEmail, createPayment, getPaymentsByInvoice, deletePayment, createStripePaymentLink, createPayPalPaymentLink, createSquarePaymentLink, createGoCardlessPaymentLink, createAuthorizeNetPaymentLink } = useDatabase();
 
+  // What the client still owes: invoice total less recorded payments and any
+  // applied credit notes. Used for everything the client sees (invoice PDF,
+  // email, payment links) so they are always quoted the same figure.
+  const creditsApplied = Math.round((fullInvoice?.credits_applied || 0) * 100) / 100;
+  const outstandingBalance = Math.max(
+    0,
+    Math.round(((fullInvoice?.total || 0) - totalPaid - creditsApplied) * 100) / 100
+  );
+  const showBalanceOnInvoice = payments.length > 0 || creditsApplied > 0;
+
   useEffect(() => {
     loadInvoiceData();
   }, [invoice]);
@@ -623,14 +633,15 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
             ` : ''}
             <hr class="t-line">
             <div class="t-total">
-              <span class="t-label">${payments.length > 0 ? 'Invoice Total' : 'Total Due'}</span>
+              <span class="t-label">${showBalanceOnInvoice ? 'Invoice Total' : 'Total Due'}</span>
               <span class="t-val">${formatCurrency(fullInvoice?.total || 0)}</span>
             </div>
           </div>
         </div>
 
-        ${payments.length > 0 ? `
+        ${showBalanceOnInvoice ? `
         <div class="payments-wrap">
+          ${payments.length > 0 ? `
           <div class="payments-heading">Payments Received</div>
           <table class="payments-table">
             <thead>
@@ -652,19 +663,28 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
               `).join('')}
             </tbody>
           </table>
+          ` : ''}
           <div class="balance-box" style="padding:0;">
             <div class="balance-stack">
               <div class="b-row">
                 <span class="b-label">Invoice Total</span>
                 <span class="b-val">${formatCurrency(fullInvoice?.total || 0)}</span>
               </div>
+              ${totalPaid > 0 ? `
               <div class="b-row">
                 <span class="b-label">Amount Paid</span>
                 <span class="b-val" style="color:#16a34a;">-${formatCurrency(totalPaid)}</span>
               </div>
+              ` : ''}
+              ${creditsApplied > 0 ? `
+              <div class="b-row">
+                <span class="b-label">Credits Applied</span>
+                <span class="b-val" style="color:#16a34a;">-${formatCurrency(creditsApplied)}</span>
+              </div>
+              ` : ''}
               <div class="b-total">
                 <span class="b-label">Balance Due</span>
-                <span class="b-val">${formatCurrency(Math.max(0, (fullInvoice?.total || 0) - totalPaid))}</span>
+                <span class="b-val">${formatCurrency(outstandingBalance)}</span>
               </div>
             </div>
           </div>
@@ -725,22 +745,31 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
   };
 
   const handleOpenEmailModal = async () => {
-    // Use balance due (total minus payments) so resent invoices reflect payments
-    const balanceDue = Math.max(0, (fullInvoice?.total || 0) - totalPaid);
-    const amountForEmail = totalPaid > 0 ? balanceDue : (fullInvoice?.total || 0);
+    // {total} is what the client still owes, so a resent invoice never asks
+    // for money that has already been paid. On an unpaid invoice it equals
+    // the invoice total, so existing templates read the same as before.
+    const amountPaid = Math.round((totalPaid + creditsApplied) * 100) / 100;
+    const vars = {
+      invoice_number: fullInvoice?.invoice_number || '',
+      company_name: settings?.company_name || '',
+      client_name: fullInvoice?.client_name || 'Valued Customer',
+      due_date: formatDate(fullInvoice?.due_date || ''),
+      total: formatCurrency(outstandingBalance),
+      balance_due: formatCurrency(outstandingBalance),
+      amount_paid: formatCurrency(amountPaid),
+      invoice_total: formatCurrency(fullInvoice?.total || 0),
+    };
+    // Replace every occurrence; leave unknown placeholders untouched.
+    const applyVars = (str) => (str || '').replace(
+      /\{(\w+)\}/g,
+      (match, key) => (Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : match)
+    );
 
-    // Populate email template variables
-    const subject = (settings?.email_subject_template || 'Invoice {invoice_number} from {company_name}')
-      .replace('{invoice_number}', fullInvoice?.invoice_number || '')
-      .replace('{company_name}', settings?.company_name || '')
-      .replace('{total}', formatCurrency(amountForEmail));
-
-    const body = (settings?.email_body_template || 'Dear {client_name},\n\nPlease find attached invoice {invoice_number} for {total}.\n\nThank you for your business!\n\nBest regards,\n{company_name}')
-      .replace('{client_name}', fullInvoice?.client_name || 'Valued Customer')
-      .replace('{invoice_number}', fullInvoice?.invoice_number || '')
-      .replace('{total}', formatCurrency(amountForEmail))
-      .replace('{due_date}', formatDate(fullInvoice?.due_date || ''))
-      .replace('{company_name}', settings?.company_name || '');
+    const subject = applyVars(settings?.email_subject_template || 'Invoice {invoice_number} from {company_name}');
+    const defaultBody = amountPaid > 0
+      ? 'Dear {client_name},\n\nPlease find attached invoice {invoice_number}. Thank you for your payment of {amount_paid}; the remaining balance is {balance_due}.\n\nThank you for your business!\n\nBest regards,\n{company_name}'
+      : 'Dear {client_name},\n\nPlease find attached invoice {invoice_number} for {total}.\n\nThank you for your business!\n\nBest regards,\n{company_name}';
+    const body = applyVars(settings?.email_body_template || defaultBody);
 
     setEmailData({
       recipient: fullInvoice.client_email || '',
@@ -806,7 +835,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
       setGeneratingPaymentLink(true);
       const result = await createStripePaymentLink({
         settings,
-        invoice: fullInvoice,
+        invoice: { ...fullInvoice, total: outstandingBalance },
         client: { id: fullInvoice.client_id, name: fullInvoice.client_name }
       });
 
@@ -827,7 +856,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
       setGeneratingPaymentLink(true);
       const result = await createPayPalPaymentLink({
         settings,
-        invoice: fullInvoice
+        invoice: { ...fullInvoice, total: outstandingBalance }
       });
 
       if (result.success) {
@@ -847,7 +876,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
       setGeneratingPaymentLink(true);
       const result = await createSquarePaymentLink({
         settings,
-        invoice: fullInvoice,
+        invoice: { ...fullInvoice, total: outstandingBalance },
         client: { id: fullInvoice.client_id, name: fullInvoice.client_name }
       });
 
@@ -868,7 +897,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
       setGeneratingPaymentLink(true);
       const result = await createGoCardlessPaymentLink({
         settings,
-        invoice: fullInvoice,
+        invoice: { ...fullInvoice, total: outstandingBalance },
         client: { id: fullInvoice.client_id, name: fullInvoice.client_name }
       });
 
@@ -894,7 +923,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
       setGeneratingPaymentLink(true);
       const result = await createAuthorizeNetPaymentLink({
         settings,
-        invoice: fullInvoice,
+        invoice: { ...fullInvoice, total: outstandingBalance },
         client: { id: fullInvoice.client_id, name: fullInvoice.client_name }
       });
 
@@ -917,7 +946,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
 
   const handleOpenPaymentModal = async () => {
     // Reset payment form with remaining balance as suggested amount
-    const balanceDue = fullInvoice.total - totalPaid;
+    const balanceDue = outstandingBalance;
     setPaymentData({
       amount: balanceDue > 0 ? balanceDue.toFixed(2) : '',
       payment_date: new Date().toISOString().split('T')[0],
@@ -1018,7 +1047,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
       setProcessingCardPayment(true);
 
       // Calculate balance due
-      const balanceDue = Math.max(0, fullInvoice.total - totalPaid);
+      const balanceDue = outstandingBalance;
 
       // Step 1: Create payment intent
       const intentResult = await window.electron.ipcRenderer.invoke('payment:createPaymentIntent', {
@@ -1168,7 +1197,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
               </h2>
               {/* Payment Gateway Buttons - Each button generates a payment link for that gateway */}
               <div className="flex space-x-2">
-                {settings?.stripe_enabled && (fullInvoice.total - totalPaid) > 0 && (
+                {settings?.stripe_enabled && outstandingBalance > 0 && (
                   <>
                     <button
                       onClick={handleGenerateStripeLink}
@@ -1180,7 +1209,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
                     </button>
                   </>
                 )}
-                {settings?.paypal_enabled && (fullInvoice.total - totalPaid) > 0 && (
+                {settings?.paypal_enabled && outstandingBalance > 0 && (
                   <button
                     onClick={handleGeneratePayPalLink}
                     disabled={generatingPaymentLink}
@@ -1190,7 +1219,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
                     {generatingPaymentLink ? 'Generating...' : 'PayPal Payment Link'}
                   </button>
                 )}
-                {settings?.square_enabled && (fullInvoice.total - totalPaid) > 0 && (
+                {settings?.square_enabled && outstandingBalance > 0 && (
                   <button
                     onClick={handleGenerateSquareLink}
                     disabled={generatingPaymentLink}
@@ -1200,7 +1229,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
                     {generatingPaymentLink ? 'Generating...' : 'Square Payment Link'}
                   </button>
                 )}
-                {settings?.gocardless_enabled && (fullInvoice.total - totalPaid) > 0 && (
+                {settings?.gocardless_enabled && outstandingBalance > 0 && (
                   <button
                     onClick={handleGenerateGoCardlessLink}
                     disabled={generatingPaymentLink}
@@ -1210,7 +1239,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
                     {generatingPaymentLink ? 'Generating...' : 'GoCardless ACH/Bank'}
                   </button>
                 )}
-                {settings?.authorizenet_enabled && (fullInvoice.total - totalPaid) > 0 && (
+                {settings?.authorizenet_enabled && outstandingBalance > 0 && (
                   <button
                     onClick={handleGenerateAuthorizeNetLink}
                     disabled={generatingPaymentLink}
@@ -1241,14 +1270,14 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
                 <p className="text-2xl font-bold text-green-900">{formatCurrency(totalPaid)}</p>
               </div>
               <div className={`p-4 rounded-lg border ${
-                fullInvoice.total - totalPaid > 0 ? 'bg-orange-50 border-orange-200' : 'bg-gray-50 border-gray-200'
+                outstandingBalance > 0 ? 'bg-orange-50 border-orange-200' : 'bg-gray-50 border-gray-200'
               }`}>
                 <p className={`text-sm font-medium ${
-                  fullInvoice.total - totalPaid > 0 ? 'text-orange-600' : 'text-gray-600'
+                  outstandingBalance > 0 ? 'text-orange-600' : 'text-gray-600'
                 }`}>Balance Due</p>
                 <p className={`text-2xl font-bold ${
-                  fullInvoice.total - totalPaid > 0 ? 'text-orange-900' : 'text-gray-900'
-                }`}>{formatCurrency(Math.max(0, fullInvoice.total - totalPaid))}</p>
+                  outstandingBalance > 0 ? 'text-orange-900' : 'text-gray-900'
+                }`}>{formatCurrency(outstandingBalance)}</p>
               </div>
             </div>
 
@@ -1458,7 +1487,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
                       placeholder="0.00"
                     />
                     <p className="text-xs text-gray-500 mt-1">
-                      Balance due: {formatCurrency(Math.max(0, fullInvoice.total - totalPaid))}
+                      Balance due: {formatCurrency(outstandingBalance)}
                     </p>
                   </div>
 
@@ -1719,7 +1748,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
 
                 <div className="mb-4 p-4 bg-blue-50 border border-blue-200 rounded-lg">
                   <p className="text-sm text-blue-800">
-                    <strong>Amount Due:</strong> {formatCurrency(Math.max(0, fullInvoice.total - totalPaid))}
+                    <strong>Amount Due:</strong> {formatCurrency(outstandingBalance)}
                   </p>
                   <p className="text-xs text-blue-600 mt-1">
                     Invoice #{fullInvoice.invoice_number}
@@ -1850,7 +1879,7 @@ function InvoicePreview({ invoice, onClose, onEdit }) {
                     ) : (
                       <>
                         <CreditCard className="w-4 h-4 mr-2" />
-                        Pay {formatCurrency(Math.max(0, fullInvoice.total - totalPaid))}
+                        Pay {formatCurrency(outstandingBalance)}
                       </>
                     )}
                   </button>

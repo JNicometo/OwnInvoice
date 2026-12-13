@@ -213,6 +213,10 @@ function Reminders() {
           remaining balance, not the original total &mdash; use {'{invoice_total}'} if you need
           the full amount before payments.
         </p>
+        <p className="mt-1 text-xs text-blue-700">
+          Automatic reminders are not sent for an invoice once any payment or deposit has been
+          recorded on it. You can still send that client a reminder for the remaining balance by hand.
+        </p>
       </div>
 
       {templates.length === 0 ? (

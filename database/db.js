@@ -3187,11 +3187,6 @@ const deleteInvoiceReminder = (id) => {
   return db.prepare('DELETE FROM invoice_reminders WHERE id = ?').run(id);
 };
 
-// Days of quiet after a payment lands before automatic reminders resume.
-// Without this, recording a deposit on an already-overdue invoice fires a
-// chasing email at the client within hours of them paying.
-const PAYMENT_GRACE_DAYS = 7;
-
 // Get invoices that need reminders
 const getInvoicesNeedingReminders = () => {
   const db = getDatabase();
@@ -3209,13 +3204,14 @@ const getInvoicesNeedingReminders = () => {
     SELECT i.*,
            c.name as client_name,
            c.email as client_email,
+           ROUND(COALESCE(p.amount_paid, 0), 2) as payments_total,
+           ROUND(COALESCE(cn.credits_applied, 0), 2) as credits_applied,
            ROUND(COALESCE(p.amount_paid, 0) + COALESCE(cn.credits_applied, 0), 2) as amount_paid,
-           ROUND(i.total - COALESCE(p.amount_paid, 0) - COALESCE(cn.credits_applied, 0), 2) as balance_due,
-           p.last_payment_date as last_payment_date
+           ROUND(i.total - COALESCE(p.amount_paid, 0) - COALESCE(cn.credits_applied, 0), 2) as balance_due
     FROM invoices i
     LEFT JOIN clients c ON i.client_id = c.id
     LEFT JOIN (
-      SELECT invoice_id, SUM(amount) as amount_paid, MAX(payment_date) as last_payment_date
+      SELECT invoice_id, SUM(amount) as amount_paid
       FROM payments GROUP BY invoice_id
     ) p ON p.invoice_id = i.id
     LEFT JOIN (
@@ -3226,15 +3222,17 @@ const getInvoicesNeedingReminders = () => {
       AND i.archived = 0
       -- Nothing left to chase (covers rounding drift on REAL columns)
       AND ROUND(i.total - COALESCE(p.amount_paid, 0) - COALESCE(cn.credits_applied, 0), 2) > 0.005
-      -- Stay quiet for a while after the client pays something
-      AND (p.last_payment_date IS NULL
-           OR date(p.last_payment_date) < date(?, '-' || ? || ' days'))
+      -- Once the client has paid anything (a deposit or part-payment), the
+      -- automatic reminder run leaves the invoice alone: chasing a client who
+      -- has just paid is what confused customers. The balance can still be
+      -- requested from the invoice (resend) or with a manual reminder.
+      AND p.amount_paid IS NULL
       AND (
         (i.status IN ('overdue', 'partial') AND date(i.due_date) < date(?))
         OR (i.status = 'pending' AND date(i.due_date) <= date(?, '+' || ? || ' days'))
       )
     ORDER BY i.due_date ASC
-  `).all(today, PAYMENT_GRACE_DAYS, today, today, daysAhead);
+  `).all(today, today, daysAhead);
 };
 
 // Batch operations for invoices

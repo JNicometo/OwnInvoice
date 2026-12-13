@@ -2817,6 +2817,9 @@ function generateReminderInvoiceHTML(invoice, settings) {
   const paidToDate = Math.round(
     invoicePayments.reduce((sum, p) => sum + (p.amount || 0), 0) * 100
   ) / 100;
+  const creditsApplied = Math.round((invoice?.credits_applied || 0) * 100) / 100;
+  const showBalance = invoicePayments.length > 0 || creditsApplied > 0;
+  const balanceDue = Math.max(0, Math.round(((invoice?.total || 0) - paidToDate - creditsApplied) * 100) / 100);
 
   const bodyFont = settings?.body_font || 'Segoe UI';
   const headingFont = settings?.heading_font || bodyFont;
@@ -2933,23 +2936,25 @@ td.r{font-variant-numeric:tabular-nums}
     ${invoice.discount_amount ? `<div class="t-row"><span class="t-label">Discount</span><span class="t-val">-${fmtCurrency(invoice.discount_amount)}</span></div>` : ''}
     <div class="t-row"><span class="t-label">Tax</span><span class="t-val">${fmtCurrency(invoice.tax)}</span></div>
     <hr class="t-line">
-    <div class="t-total"><span class="t-label">${invoicePayments.length > 0 ? 'Invoice Total' : 'Total Due'}</span><span class="t-val">${fmtCurrency(invoice.total)}</span></div>
+    <div class="t-total"><span class="t-label">${showBalance ? 'Invoice Total' : 'Total Due'}</span><span class="t-val">${fmtCurrency(invoice.total)}</span></div>
   </div>
 </div>
-${invoicePayments.length > 0 ? `
+${showBalance ? `
 <div class="payments-wrap">
+  ${invoicePayments.length > 0 ? `
   <div class="payments-heading">Payments Received</div>
   <table class="payments-table">
     <thead><tr><th>Date</th><th>Method</th><th>Reference</th><th class="r" style="width:96px">Amount</th></tr></thead>
     <tbody>
       ${invoicePayments.map(p => `<tr><td>${fmtDate(p.payment_date)}</td><td>${p.payment_method || '-'}</td><td>${p.reference_number || '-'}</td><td class="r" style="font-weight:600">${fmtCurrency(p.amount)}</td></tr>`).join('')}
     </tbody>
-  </table>
+  </table>` : ''}
   <div class="balance-area">
     <div class="balance-stack">
       <div class="b-row"><span class="b-label">Invoice Total</span><span class="b-val">${fmtCurrency(invoice.total)}</span></div>
-      <div class="b-row"><span class="b-label">Amount Paid</span><span class="b-val" style="color:#16a34a">-${fmtCurrency(paidToDate)}</span></div>
-      <div class="b-total"><span class="b-label">Balance Due</span><span class="b-val">${fmtCurrency(Math.max(0, (invoice.total || 0) - paidToDate))}</span></div>
+      ${paidToDate > 0 ? `<div class="b-row"><span class="b-label">Amount Paid</span><span class="b-val" style="color:#16a34a">-${fmtCurrency(paidToDate)}</span></div>` : ''}
+      ${creditsApplied > 0 ? `<div class="b-row"><span class="b-label">Credits Applied</span><span class="b-val" style="color:#16a34a">-${fmtCurrency(creditsApplied)}</span></div>` : ''}
+      <div class="b-total"><span class="b-label">Balance Due</span><span class="b-val">${fmtCurrency(balanceDue)}</span></div>
     </div>
   </div>
 </div>
@@ -2994,15 +2999,17 @@ async function sendReminderEmail(invoice, template, client) {
       return false;
     }
 
-    // Payments/credits already applied. getInvoicesNeedingReminders supplies
-    // these; fall back to a direct lookup for manually triggered sends.
+    // Work the balance out once, from the database, so the email text and the
+    // attached PDF always quote the same figure — whether this is the automatic
+    // run or the manual "Send reminder" button.
+    const fullInvoice = db.getInvoice(invoice.id);
     const payments = db.getPaymentsByInvoice(invoice.id) || [];
-    const amountPaid = invoice.amount_paid != null
-      ? invoice.amount_paid
-      : Math.round(payments.reduce((sum, p) => sum + (p.amount || 0), 0) * 100) / 100;
-    const balanceDue = invoice.balance_due != null
-      ? Math.max(0, invoice.balance_due)
-      : Math.max(0, Math.round(((invoice.total || 0) - amountPaid) * 100) / 100);
+    const round2 = (n) => Math.round((n || 0) * 100) / 100;
+    const paymentsTotal = round2(payments.reduce((sum, p) => sum + (p.amount || 0), 0));
+    const creditsApplied = round2(fullInvoice?.credits_applied ?? invoice.credits_applied ?? 0);
+    const invoiceTotal = round2(fullInvoice?.total ?? invoice.total);
+    const amountPaid = round2(paymentsTotal + creditsApplied);
+    const balanceDue = Math.max(0, round2(invoiceTotal - amountPaid));
 
     // {total} resolves to the outstanding balance so existing templates read
     // correctly once a deposit has been applied. On an unpaid invoice the
@@ -3015,7 +3022,7 @@ async function sendReminderEmail(invoice, template, client) {
       total: balanceDue.toFixed(2),
       balance_due: balanceDue.toFixed(2),
       amount_paid: amountPaid.toFixed(2),
-      invoice_total: (invoice.total || 0).toFixed(2),
+      invoice_total: invoiceTotal.toFixed(2),
     };
 
     // Global match, so a variable used more than once in a template is fully
@@ -3028,10 +3035,11 @@ async function sendReminderEmail(invoice, template, client) {
     const subject = applyVars(template.subject);
     const body = applyVars(template.message);
 
-    // Get the full invoice with items for PDF generation
-    const fullInvoice = db.getInvoice(invoice.id);
-    // Attach payments so the PDF shows the same balance the client is being asked for
-    if (fullInvoice) fullInvoice.payments = payments;
+    // Attach payments/credits so the PDF shows the same balance the client is being asked for
+    if (fullInvoice) {
+      fullInvoice.payments = payments;
+      fullInvoice.credits_applied = creditsApplied;
+    }
 
     // Generate invoice PDF
     const pdfData = await generateInvoicePDF(fullInvoice, settings);
